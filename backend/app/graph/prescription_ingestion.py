@@ -1,7 +1,8 @@
 """LangGraph Workflow for Prescription Ingestion & Clinical Safety Verification.
 
 Multi-agent pipeline:
-1. OCR Agent: Extracts raw text from prescription image (or simulation).
+1. OCR Agent: Accepts patient-provided prescription text. Image OCR is
+   not available and fails explicitly; it never simulates extraction.
 2. Parsing Agent: Parses OCR text into structured PrescriptionCreate schema via LLM.
 3. Safety Agent: Performs deterministic clinical safety evaluation (allergies,
    conditions, drug-drug interactions, duplicate therapies, polypharmacy).
