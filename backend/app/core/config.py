@@ -8,10 +8,23 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "Medication Assistant API"
     ENVIRONMENT: str = "development"
-    DEBUG: bool = True
+    # Fail-safe default: debug must be opted into explicitly in development.
+    DEBUG: bool = False
 
     DATABASE_URL: str
-    ALLOWED_ORIGINS: str = "*"
+    # Explicit origins only. Wildcard origins are never combined with
+    # credentialed CORS (see app.main); production must set real origins.
+    ALLOWED_ORIGINS: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:8080,http://127.0.0.1:8080"
+    )
+
+    # In-process rate limits (requests per minute). See app.core.rate_limit;
+    # these are abuse brakes, not a substitute for gateway rate limiting.
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_AUTH_PER_MINUTE: int = 60
+    RATE_LIMIT_CHAT_PER_MINUTE: int = 30
+    RATE_LIMIT_UPLOAD_PER_MINUTE: int = 20
 
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
@@ -31,7 +44,7 @@ class Settings(BaseSettings):
 
     # SQL statement logging. Gated on its own flag so DEBUG can stay True without
     # flooding the log with every query — a plausible route to logging patient data
-    # in any shared environment.
+    # in any shared environment. Keep False outside local debugging.
     SQL_ECHO: bool = False
 
     model_config = SettingsConfigDict(
@@ -46,5 +59,51 @@ class Settings(BaseSettings):
         if self.GEMINI_ENABLED and not self.GEMINI_API_KEY:
             raise ValueError("GEMINI_API_KEY must be set if GEMINI_ENABLED is True")
         return self
+
+    @model_validator(mode="after")
+    def validate_production(self) -> "Settings":
+        """Fail closed on unsafe production configuration.
+
+        Copying an example env file must never silently run production with
+        a placeholder secret, debug on, or wildcard CORS origins.
+        """
+        if self.ENVIRONMENT.strip().lower() != "production":
+            return self
+        if self.DEBUG:
+            raise ValueError("DEBUG must be False when ENVIRONMENT=production")
+        secret = (self.SECRET_KEY or "").strip()
+        placeholder_markers = (
+            "change-me", "changeme", "placeholder", "example",
+            "your-", "do-not-use", "ci-testing", "dev-secret", "test-secret",
+        )
+        if len(secret) < 32 or any(m in secret.lower() for m in placeholder_markers):
+            raise ValueError(
+                "SECRET_KEY must be a long random value (32+ characters) in "
+                "production; placeholder/example secrets are rejected. "
+                "Generate one with: openssl rand -hex 32"
+            )
+        origins = [o.strip() for o in self.ALLOWED_ORIGINS.split(",") if o.strip()]
+        if not origins or "*" in origins:
+            raise ValueError(
+                "ALLOWED_ORIGINS must list explicit origins in production; "
+                "wildcard origins are not allowed with credentialed CORS"
+            )
+        if self.GEMINI_ENABLED and self.GEMINI_API_KEY:
+            key = self.GEMINI_API_KEY.strip().lower()
+            if any(m in key for m in placeholder_markers):
+                raise ValueError(
+                    "GEMINI_API_KEY looks like a placeholder in production; "
+                    "set a real key or GEMINI_ENABLED=false"
+                )
+        return self
+
+    @property
+    def allowed_origins_list(self) -> list[str]:
+        """Parsed CORS origins with any wildcard removed."""
+        return [
+            o.strip()
+            for o in self.ALLOWED_ORIGINS.split(",")
+            if o.strip() and o.strip() != "*"
+        ]
 
 settings = Settings()
