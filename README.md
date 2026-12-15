@@ -117,7 +117,29 @@ python test_e2e_adherence_lifecycle.py
 There are many more backend test files than CI currently runs, and Flutter
 tests exist but CI currently runs `flutter analyze` only. Test counts and CI
 scope should be read from the workflow file, not assumed to cover the whole
-suite.
+suite. The Phase 2 P0 tests in `test_phase2_p0_safety.py` are re-exported
+from `test_agent_endpoint.py` so the existing CI command above executes
+them (authorization negative tests, production-config rejection, input
+limits, 429 rate limiting, proxy-header handling); remove that re-export
+once `ci.yml` names `test_phase2_p0_safety.py` directly.
+
+### Rate limiting and proxies (known limitation)
+
+Rate limits (auth, chat, prescription upload) are enforced by an
+**in-process** limiter: each backend process keeps its own counters, so
+with multiple workers/replicas the effective limit multiplies and limits
+reset on restart. It is a single-process abuse brake, not production
+rate limiting — multi-worker deployments need a shared limiter (e.g.
+Redis) or gateway-level limiting.
+
+By default the limiter keys on the direct peer IP and ignores
+`X-Forwarded-For`, so clients cannot spoof that header to evade limits.
+Set `TRUST_PROXY_HEADERS=true` **only** when the app sits behind a proxy
+you control that strips/overwrites client-supplied forwarding headers;
+otherwise leave it `false`. Likewise, do not enable ASGI-server
+proxy-header handling (e.g. uvicorn `--proxy-headers`) in front of an
+untrusted network, as that rewrites the peer address before the app's
+own checks run.
 
 ---
 
