@@ -7,6 +7,8 @@ limits, and the in-process rate limiter.
 
 import base64
 from datetime import date, time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
@@ -15,8 +17,8 @@ from sqlalchemy import select
 from conftest import register
 from app.agents.ocr_agent import OCRUnavailable, extract_prescription_text
 from app.agents.parsing_agent import _heuristic_parse_prescription
-from app.core.config import Settings
-from app.core.rate_limit import RateLimiter
+from app.core.config import Settings, settings
+from app.core.rate_limit import RateLimiter, client_ip, rate_limiter
 from app.models.clinician_patient_assignment import ClinicianPatientAssignment
 from app.models.medication_schedule import MedicationSchedule
 from app.models.patient import Patient
@@ -243,3 +245,121 @@ async def test_input_size_limits(client: AsyncClient, session):
     )
     assert resp.status_code == 422, resp.text
     assert "OCR is not available" in resp.json()["detail"]
+
+
+# ------------------------------------------- pre-merge verification additions
+# These run in CI via re-export from test_agent_endpoint.py (the existing
+# workflow names that file explicitly; see the note there).
+
+def test_production_rejects_short_secret_and_empty_origins():
+    with pytest.raises(ValueError, match="SECRET_KEY"):
+        _settings(ENVIRONMENT="production", SECRET_KEY="too-short")
+    with pytest.raises(ValueError, match="ALLOWED_ORIGINS"):
+        _settings(ENVIRONMENT="production", ALLOWED_ORIGINS="")
+    with pytest.raises(ValueError, match="ALLOWED_ORIGINS"):
+        _settings(
+            ENVIRONMENT="production",
+            ALLOWED_ORIGINS="https://example.com,*",
+        )
+
+
+@pytest.mark.asyncio
+async def test_oversized_and_wrong_type_image_uploads_rejected(
+    client: AsyncClient,
+):
+    patient_headers = await register(client, "uploadlimits@example.com")
+
+    oversized = base64.b64encode(
+        b"\x89PNG\r\n\x1a\n" + b"\x00" * (5 * 1024 * 1024)
+    ).decode()
+    resp = await client.post(
+        "/api/v1/prescriptions/upload",
+        json={"image_base64": oversized},
+        headers=patient_headers,
+    )
+    assert resp.status_code == 422, resp.text[:500]
+
+    gif = base64.b64encode(b"GIF89a" + b"\x00" * 32).decode()
+    resp = await client.post(
+        "/api/v1/prescriptions/upload",
+        json={"image_base64": gif},
+        headers=patient_headers,
+    )
+    assert resp.status_code == 422, resp.text
+
+
+def _fake_request(peer="203.0.113.9", forwarded=None):
+    headers = {}
+    if forwarded is not None:
+        headers["x-forwarded-for"] = forwarded
+    return SimpleNamespace(
+        client=SimpleNamespace(host=peer), headers=headers
+    )
+
+
+def test_client_ip_ignores_forwarded_for_by_default(monkeypatch):
+    monkeypatch.setattr(settings, "TRUST_PROXY_HEADERS", False)
+    request = _fake_request(forwarded="198.51.100.7, 10.0.0.1")
+    assert client_ip(request) == "203.0.113.9"
+
+
+def test_client_ip_honours_forwarded_for_only_when_trusted(monkeypatch):
+    monkeypatch.setattr(settings, "TRUST_PROXY_HEADERS", True)
+    request = _fake_request(forwarded="198.51.100.7, 10.0.0.1")
+    assert client_ip(request) == "198.51.100.7"
+    # Garbage in the header falls back to the peer, never to the garbage.
+    assert client_ip(_fake_request(forwarded="not-an-ip")) == "203.0.113.9"
+    assert client_ip(_fake_request()) == "203.0.113.9"
+
+
+async def _chat(client, headers, forwarded=None):
+    extra = {"X-Forwarded-For": forwarded} if forwarded else {}
+    with patch(
+        "app.api.v1.endpoints.agent.get_generative_response",
+        new_callable=AsyncMock,
+    ) as mock_generate:
+        mock_generate.return_value = ("ok", "OK")
+        return await client.post(
+            "/api/v1/agent/chat",
+            json={"message": "Hello"},
+            headers={**headers, **extra},
+        )
+
+
+@pytest.mark.asyncio
+async def test_chat_rate_limit_429_and_spoofed_forwarded_for_ignored(
+    client: AsyncClient, monkeypatch
+):
+    patient_headers = await register(client, "ratelimit@example.com")
+    monkeypatch.setattr(settings, "RATE_LIMIT_CHAT_PER_MINUTE", 1)
+    monkeypatch.setattr(settings, "TRUST_PROXY_HEADERS", False)
+    rate_limiter.reset()
+    try:
+        first = await _chat(client, patient_headers, forwarded="198.51.100.7")
+        assert first.status_code == 200, first.text
+        # A different spoofed X-Forwarded-For must not buy a fresh bucket:
+        # the limiter keys on the direct peer by default.
+        second = await _chat(client, patient_headers, forwarded="198.51.100.8")
+        assert second.status_code == 429, second.text
+        assert second.headers.get("Retry-After") == "60"
+    finally:
+        rate_limiter.reset()
+
+
+@pytest.mark.asyncio
+async def test_trusted_proxy_headers_key_rate_limit_per_client(
+    client: AsyncClient, monkeypatch
+):
+    patient_headers = await register(client, "trustedproxy@example.com")
+    monkeypatch.setattr(settings, "RATE_LIMIT_CHAT_PER_MINUTE", 1)
+    monkeypatch.setattr(settings, "TRUST_PROXY_HEADERS", True)
+    rate_limiter.reset()
+    try:
+        first = await _chat(client, patient_headers, forwarded="198.51.100.7")
+        assert first.status_code == 200, first.text
+        other = await _chat(client, patient_headers, forwarded="198.51.100.8")
+        assert other.status_code == 200, other.text
+        again = await _chat(client, patient_headers, forwarded="198.51.100.7")
+        assert again.status_code == 429, again.text
+    finally:
+        rate_limiter.reset()
