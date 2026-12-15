@@ -15,16 +15,23 @@ app = FastAPI(
     openapi_url=None if is_prod else "/openapi.json",
 )
 
-allowed_origins = [o.strip() for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()]
-if not allowed_origins:
-    allowed_origins = ["*"]
+# Never combine wildcard origins with credentials. Wildcards in
+# ALLOWED_ORIGINS are dropped; if nothing explicit remains, fall back to
+# local development origins only (production startup rejects this state in
+# Settings.validate_production).
+allowed_origins = settings.allowed_origins_list or [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 app.include_router(api_router, prefix=settings.API_V1_PREFIX)
