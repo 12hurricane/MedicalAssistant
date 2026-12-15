@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     RATE_LIMIT_AUTH_PER_MINUTE: int = 60
     RATE_LIMIT_CHAT_PER_MINUTE: int = 30
     RATE_LIMIT_UPLOAD_PER_MINUTE: int = 20
+    # Only enable when the app sits behind a proxy you control that strips/
+    # overwrites X-Forwarded-For from clients. When False (default), the
+    # rate limiter keys on the direct peer address and forwarding headers
+    # are ignored, so clients cannot spoof their IP to evade limits.
+    TRUST_PROXY_HEADERS: bool = False
 
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
