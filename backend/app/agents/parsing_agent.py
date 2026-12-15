@@ -106,7 +106,20 @@ def _heuristic_parse_prescription(text: str) -> Dict[str, Any]:
 
         instructions = None
         if len(parts) > 1:
-            instructions = parts[-1].strip()
+            candidate = parts[-1].strip()
+            # A trailing frequency/duration segment ("three times daily",
+            # "twice daily for 10 days") is not an instruction; only keep
+            # text that says something beyond frequency and duration.
+            remainder = candidate.lower()
+            for phrase in (
+                "three times daily", "four times daily", "twice daily",
+                "once daily", "as needed", "tid", "qid", "bid", "bd",
+                "qd", "od", "prn",
+            ):
+                remainder = remainder.replace(phrase, " ")
+            remainder = re.sub(r"for\s+\d+\s*days?", " ", remainder)
+            if re.search(r"[a-z]", remainder):
+                instructions = candidate
 
         if frequency is None:
             raise ValueError(
@@ -125,21 +138,12 @@ def _heuristic_parse_prescription(text: str) -> Dict[str, Any]:
         })
 
     if not medications:
-        if frequency is None:
-            raise ValueError(
-                "Could not determine the dosing frequency for "
-                f"{name_only or drug_part!r} from the provided text; "
-                "manual entry is required rather than assuming a frequency."
-            )
-
-        medications.append({
-            "medicine_name": "Metformin",
-            "strength": "500mg",
-            "dose": "1 tablet",
-            "frequency": "twice daily",
-            "duration_days": 30 or null,
-            "instructions": "Take with meals",
-        })
+        # Never fabricate a default medication: fail loudly so a human
+        # enters the prescription manually.
+        raise ValueError(
+            "No medications could be determined from the provided text; "
+            "manual entry is required."
+        )
 
     return {
         "doctor_name": doctor_name,
