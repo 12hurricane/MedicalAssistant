@@ -114,8 +114,15 @@ async def get_schedule_versions(
     sched = await db.execute(
         select(MedicationSchedule).where(MedicationSchedule.id == schedule_id)
     )
-    if not sched.scalars().first():
+    schedule = sched.scalars().first()
+    if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
+
+    # Assignment-aware authorization: only the assigned clinician (or an
+    # admin) may inspect this patient's schedule version history.
+    await verify_patient_access(
+        patient_id=schedule.patient_id, current_user=current_user, db=db
+    )
 
     rows = await db.execute(
         select(ScheduleVersion)
