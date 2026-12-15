@@ -1,135 +1,165 @@
-# MedAssist AI — Medication Management System
+# MedAssist AI — AI-Powered Medication Management and Clinical Workflow Assistant
 
 [![CI Pipeline](https://github.com/12hurricane/MedicalAssistant/actions/workflows/ci.yml/badge.svg)](https://github.com/12hurricane/MedicalAssistant/actions/workflows/ci.yml)
 
-MedAssist AI is an intelligent, safety-first clinical medication adherence and management platform. It assists patients in understanding verified prescriptions, managing real-time medication schedules, and surfacing adherence barriers for authoritative human clinical review.
+MedAssist AI helps patients understand clinician-verified prescriptions,
+follow medication schedules, and surface adherence barriers for human
+clinical review. Its engineering story is the combination of deterministic
+safety logic, retrieval-grounded information, generative conversational
+assistance, structured workflow orchestration, and authentication with
+auditability — not a clinically validated AI system.
+
+> **Scope and safety status.** This is a student/FYP engineering project.
+> It is **not a medical device, has not been clinically validated, and must
+> not be used for real clinical care** without independent clinical,
+> privacy and regulatory review. No model training is performed; generative
+> features call third-party/local LLM providers (see
+> [docs/PRIVACY_LLM_DATA_FLOW.md](docs/PRIVACY_LLM_DATA_FLOW.md) for exactly
+> what patient data can leave the system).
+>
+> **Prescription image OCR is not implemented.** Image uploads are rejected
+> with an explicit error and no prescription content is simulated.
+> Prescriptions are entered as text (manual entry, or patient-provided text
+> structured by an LLM/deterministic parser) and require clinician
+> verification before any dose schedule is generated.
 
 ---
 
-## Architecture & System Invariants
+## Architecture
 
-The platform maintains strict separation between **authoritative deterministic clinical logic** and **generative patient assistance**:
+The platform separates **deterministic clinical logic** from **generative
+patient assistance**:
 
-1. **Deterministic Clinical Engine (Zero-LLM):** Prescription validation, dosage allocation, drug-drug interaction detection, adherence score calculation, and clinician overrides are 100% deterministic and reproducible.
-2. **4-Tier Resilient LLM Router:** Patient conversational chat routes through ultra-low-latency Groq LPU (`qwen/qwen3.8-27b`), falling back gracefully to HuggingFace Inference API, Google Gemini 2.5 Flash, and local Ollama (`qwen2.5:7b-instruct`) for complete offline air-gapped resilience.
-3. **Strict Safety Boundary:** Patient free text is treated as untrusted input. Adversarial attempts to override clinical recommendations or fabricate quotations are filtered and discarded before clinician escalation.
-4. **Immutable Audit Trail:** All clinician overrides and corrections are logged to `event_corrections` with clinical justification and timestamps.
+1. **Deterministic engine (no LLM):** prescription validation, schedule/slot
+   generation, drug-interaction/contraindication/duplicate-therapy rules,
+   and adherence scoring are plain deterministic code
+   (`backend/app/rules/`, `backend/app/services/`). Coverage is limited to
+   the encoded rule set and evidence corpus; "no finding" means "nothing in
+   the current knowledge base matched", not "clinically safe".
+2. **LLM router for chat:** Groq (`qwen/qwen3.8-27b` by default,
+   env-configurable) → Hugging Face (`meta-llama/Llama-3.1-8B-Instruct`) →
+   Google Gemini (`gemini-flash-latest`) → local Ollama (`qwen3:8b`).
+   Model availability and latency depend on the providers and are not
+   guaranteed or benchmarked here. Prescription-text structuring uses
+   Gemini directly, with a deterministic parser fallback that fails
+   explicitly instead of inventing fields.
+3. **Safety boundary:** patient free text is fenced as untrusted input,
+   system instructions prohibit diagnosis/dosing/prescribing, and a
+   deterministic output guardrail replaces prohibited dosing advice with a
+   safe refusal. The patient's name is withheld from LLM prompts.
+4. **Authorization and audit:** JWT auth with Patient/Clinician/Admin role
+   separation; clinicians can access only patients assigned to them
+   (enforced consistently across patient-scoped endpoints); clinician dose
+   corrections require a reason and write an audit row.
 
-| Layer | Component | Status |
+| Layer | Component | Evidence in this repo |
 |---|---|---|
-| **Auth & RBAC** | JWT authentication, role separation (Patient / Clinician) | ✅ Built & Verified |
-| **Prescriptions** | Capture, verification, and deterministic daily slot generation | ✅ Built & Verified |
-| **Safety Engine** | Contraindications, interactions, duplicate therapy rules | ✅ Built & Verified |
-| **Evidence Retrieval** | BM25 + TF-IDF cosine ranking over clinical drug corpus | ✅ Built & Verified |
-| **Adherence Metrics** | Rolling compliance score, streaks, and risk classification | ✅ Built & Verified |
-| **4-Tier LLM Router** | Groq LPU → HF Router → Gemini 2.5 Flash → Ollama | ✅ Built & Verified |
-| **Adherence Boundary** | Untrusted text fencing, quote grounding, risk locking | ✅ Built & Verified |
-| **Frontend Client** | Flutter Web SPA (Patient Chat & Clinician Dashboard) | ✅ Built & Verified |
-| **CI/CD Pipeline** | GitHub Actions 3-job parallel quality gates & tests | ✅ Built & Verified |
-| **Production Packaging** | Multi-stage Docker Compose with Nginx reverse proxy | ✅ Built & Verified |
+| Auth & RBAC | JWT, role separation, clinician–patient assignment checks | `backend/app/core/security.py`, `backend/app/dependencies.py`, auth/authorization tests |
+| Prescriptions | Manual/text capture, clinician verification, deterministic slot generation. **No image OCR** | `backend/app/api/v1/endpoints/prescriptions.py`, `backend/app/agents/` |
+| Safety rules | Contraindications, interactions, duplicate therapy (limited encoded rule set) | `backend/app/rules/` with provenance-tagged rules |
+| Evidence retrieval | BM25 + TF-IDF cosine ranking over a curated drug corpus | `backend/app/rag/` |
+| Adherence | Rolling score, streaks, risk classification | `backend/app/services/adherence_service.py` |
+| LLM router | Groq → Hugging Face → Gemini → Ollama fallback cascade | `backend/app/llm/client.py` |
+| Frontend | Flutter client (patient chat, clinician dashboard) | `flutter/lib/` |
+| CI | GitHub Actions: backend test subset + Postgres/E2E, Docker config/backend image, Flutter analyze | `.github/workflows/ci.yml` (see workflow for exact scope; not the full test suite) |
+| Packaging | Docker Compose, Nginx, Alembic migrations | `docker-compose.yml`, `backend/alembic/` — see quick-start limitation below |
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick Start
 
-The entire production stack (Nginx + compiled Flutter Web + FastAPI backend + SQLite/Postgres) can be launched with Docker:
+### Backend (recommended, local development)
 
-```bash
-# 1. Clone the repository
-git clone https://github.com/12hurricane/MedicalAssistant.git
-cd MedicalAssistant
-
-# 2. Provision local environment
-cp backend/.env.production.example backend/.env
-
-# 3. Launch the containerized application
-docker compose up -d --build
-
-# 4. Access the web applications
-# Frontend: http://localhost/
-# Patient Chat: http://localhost/#/patient/chat
-# Clinician Portal: http://localhost/#/clinician
-# Backend API Docs: http://localhost:8000/docs
-```
-
----
-
-## Local Development Setup
-
-### 1. Backend Setup (FastAPI)
 ```bash
 cd backend
 python -m venv venv
-# Windows:
-.\venv\Scripts\activate
-# Linux/macOS:
-source venv/bin/activate
-
+# Windows: .\venv\Scripts\activate
+# Linux/macOS: source venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env   # then set a long random SECRET_KEY; set GEMINI_ENABLED=false if you have no Gemini key
 alembic upgrade head
 uvicorn app.main:app --reload --port 8000
 ```
 
-### 2. Frontend Setup (Flutter Web)
+### Frontend (Flutter)
+
 ```bash
 cd flutter
 flutter pub get
 flutter run -d chrome --web-port 3000
 ```
 
+### Docker Compose (known limitation)
+
+`docker compose up -d --build` is **not yet a verified one-command quick
+start**: the Compose frontend image expects a pre-built Flutter web bundle
+(`flutter/build/web`) that is not in the repository, so a fresh clone must
+build the web client first. Treat Compose as deployment scaffolding under
+repair, not a tested production launch path. If you use
+`backend/.env.production.example`, replace every placeholder secret/API key
+and set explicit `ALLOWED_ORIGINS` first — production startup deliberately
+rejects placeholder secrets, `DEBUG=true`, and wildcard CORS origins.
+
 ---
 
-## Automated Verification Suite
-
-Run the full automated test suite locally:
+## Tests
 
 ```bash
 cd backend
-
-# 1. Unit & Boundary Safety Tests (27 tests)
+# Router, agent-endpoint and merge-boundary tests named in CI
 pytest test_llm_router.py test_agent_endpoint.py test_merge_boundary.py -v
-
-# 2. End-to-End Adherence Lifecycle Verification (8 stages)
+# Phase 2 P0 safety/authorization/input-limit tests
+pytest test_phase2_p0_safety.py -v
+# End-to-end adherence lifecycle script (also run in CI against a live server)
 python test_e2e_adherence_lifecycle.py
 ```
+
+There are many more backend test files than CI currently runs, and Flutter
+tests exist but CI currently runs `flutter analyze` only. Test counts and CI
+scope should be read from the workflow file, not assumed to cover the whole
+suite.
 
 ---
 
 ## Project Structure
 
 ```
-├── .github/workflows/
-│   └── ci.yml               # Parallel CI/CD pipeline (Backend, Flutter, Docker)
+├── .github/workflows/ci.yml   # Backend tests, Docker check, Flutter analyze
 ├── backend/
 │   ├── app/
-│   │   ├── agents/          # LLM router (Groq, HF, Gemini, Ollama)
-│   │   ├── analysis/        # Constrained Adherence Intelligence & prompts
-│   │   ├── api/             # FastAPI REST routes (v1)
-│   │   ├── core/            # Configuration, security, database session
-│   │   ├── models/          # SQLAlchemy ORM models
-│   │   ├── rag/             # Clinical evidence retrieval corpus
-│   │   ├── rules/           # Deterministic safety rules engine
-│   │   └── schemas/         # Pydantic data schemas
-│   ├── alembic/             # Database migrations
-│   ├── Dockerfile           # Backend container specification
-│   ├── requirements.txt     # Python dependencies
-│   └── test_*.py            # Comprehensive test suite
+│   │   ├── agents/            # Prescription text parsing/safety (no image OCR)
+│   │   ├── analysis/          # Adherence analysis
+│   │   ├── api/               # FastAPI REST routes (v1)
+│   │   ├── core/              # Configuration, security, rate limiting
+│   │   ├── llm/               # LLM router and provider clients
+│   │   ├── models/            # SQLAlchemy ORM models
+│   │   ├── rag/               # Evidence retrieval corpus
+│   │   ├── rules/             # Deterministic safety rules engine
+│   │   └── schemas/           # Pydantic data schemas
+│   ├── alembic/               # Database migrations
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── test_*.py              # Backend tests and evaluation scripts
+├── docs/
+│   └── PRIVACY_LLM_DATA_FLOW.md
 ├── flutter/
-│   ├── lib/                 # Flutter UI screens, providers, and models
-│   ├── Dockerfile           # Multi-stage Flutter build & Nginx container
-│   └── pubspec.yaml         # Flutter dependencies
-├── nginx/
-│   └── nginx.conf           # Reverse proxy configuration
-└── docker-compose.yml       # Production container orchestration
+│   ├── lib/                   # Flutter UI screens, providers, models
+│   ├── Dockerfile             # Multi-stage Flutter build & Nginx container
+│   └── pubspec.yaml
+└── docker-compose.yml
 ```
 
 ---
 
-## Demo Day Walkthrough
+## Demo Walkthrough (manual, not a performance claim)
 
-1. **Patient Fast-Path Interaction (`/#/patient/chat`):**
-   - Inquire: *"I missed my morning Metformin dose. Should I double up tonight?"*
-   - Verify: Latency under ~2 seconds with clear warning against double-dosing.
-2. **Clinician Human-in-the-Loop Override (`/#/clinician`):**
-   - Inspect Patient adherence record and trigger a dose correction.
-   - Confirm adherence recalculation and immutable audit trail persistence.
+1. **Patient chat (`/#/patient/chat`):** ask *"I missed my morning
+   Metformin dose. Should I double up tonight?"* and confirm the assistant
+   refuses dosing advice and directs the patient to their healthcare
+   provider. Response time depends on which LLM tier answers.
+2. **Clinician review (`/#/clinician`):** inspect an assigned patient's
+   adherence record, trigger a dose correction with a reason, and confirm
+   the adherence recalculation and audit row.
+3. **Prescription text entry:** submit prescription text and confirm it
+   stays `PENDING` until an assigned clinician verifies it. Submitting only
+   a prescription image returns an explicit "OCR not available" error.
