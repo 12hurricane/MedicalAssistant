@@ -53,12 +53,19 @@ class GeminiClient:
         if format == "json":
             payload["generationConfig"]["responseMimeType"] = "application/json"
             
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        # API key goes in a header, never in the URL query string, so it
+        # cannot leak into access logs, proxies or error reports that
+        # record URLs.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
         client_timeout = timeout or settings.GEMINI_TIMEOUT
 
         try:
             response = await self._client.post(
-                url, json=payload, timeout=client_timeout
+                url, json=payload, headers=headers, timeout=client_timeout
             )
             response.raise_for_status()
             data = response.json()
