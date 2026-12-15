@@ -44,7 +44,7 @@ async def test_parse_prescription_text_malformed_json_falls_back(mock_gemini):
     mock_gemini.generate = AsyncMock(return_value="{ missing_quotes: ")
     
     # It should catch JSONDecodeError and use the heuristic fallback without crashing
-    result = await parse_prescription_text("Dr. Fallback\n- Amoxicillin 500mg tid")
+    result = await parse_prescription_text("Dr. Fallback\nDate: 2026-11-01\n- Amoxicillin 500mg tid")
     
     # It falls back to deterministic parsing which extracts from the text
     assert result["doctor_name"] == "Dr. Fallback"
@@ -56,7 +56,7 @@ async def test_parse_prescription_text_empty_response(mock_gemini):
     # Simulating an empty string from gemini (handled by our new explicit check)
     mock_gemini.generate = AsyncMock(return_value="")
     
-    result = await parse_prescription_text("Dr. Empty\n- Lisinopril 10mg once daily")
+    result = await parse_prescription_text("Dr. Empty\nDate: 2026-11-01\n- Lisinopril 10mg once daily")
     
     assert result["doctor_name"] == "Dr. Empty"
     assert result["medications"][0]["medicine_name"] == "Lisinopril  once daily"

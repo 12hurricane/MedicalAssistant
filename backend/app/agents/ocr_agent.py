@@ -1,55 +1,58 @@
 """OCR Agent for prescription ingestion.
 
-Extracts text from raw prescription images (base64) or accepts direct text inputs.
-Supports pluggable vision backend with realistic simulated fallback for local
-inference environments without heavy vision model dependencies.
+Prescription *image* OCR is not implemented. This module must never invent
+prescription content: an uploaded image raises :class:`OCRUnavailable` so the
+caller can ask the patient to enter the prescription text manually (or use a
+real, verified OCR engine in future). Only text the patient actually provided
+is passed through.
 """
 
-from typing import Optional, Dict, Any
+from typing import Optional
 import logging
 
 logger = logging.getLogger(__name__)
 
-MOCK_PRESCRIPTION_TEXT = (
-    "Dr. Sarah Jenkins, MD\n"
-    "Metro Health Clinic\n"
-    "Date: 2026-10-01\n"
-    "Patient: John Doe\n\n"
-    "Rx:\n"
-    "1. Metformin 500mg - 1 tablet twice daily with meals for 30 days\n"
-    "2. Lisinopril 10mg - 1 tablet once daily in the morning for 30 days\n"
-)
+
+class OCRUnavailable(ValueError):
+    """Raised when prescription text cannot be extracted from an image.
+
+    Subclasses ValueError so existing error handling (graph node -> HTTP 422)
+    keeps working without fabricating a prescription.
+    """
 
 
 async def extract_prescription_text(
     image_base64: Optional[str] = None,
     raw_text: Optional[str] = None,
 ) -> str:
-    """Extract text from prescription image or return provided/simulated text.
+    """Return patient-provided prescription text; never simulate OCR.
 
     Args:
-        image_base64: Base64-encoded string of the prescription image.
-        raw_text: Pre-extracted text string (if available).
+        image_base64: Base64-encoded prescription image. Image OCR is not
+            available, so providing only an image raises OCRUnavailable.
+        raw_text: Prescription text entered/provided by the patient.
 
     Returns:
-        Extracted raw text string.
+        The provided raw text, stripped.
 
     Raises:
+        OCRUnavailable: If only an image is provided.
         ValueError: If neither image_base64 nor raw_text is provided.
     """
     if raw_text and raw_text.strip():
         logger.info("OCR Agent: using provided raw text (%d characters)", len(raw_text))
         return raw_text.strip()
 
-    if not image_base64:
-        raise ValueError("No image or raw text provided to OCR agent.")
+    if image_base64:
+        logger.warning(
+            "OCR Agent: image upload received (%d base64 chars) but image OCR "
+            "is not available; refusing to fabricate prescription text",
+            len(image_base64),
+        )
+        raise OCRUnavailable(
+            "Prescription image OCR is not available. Please enter the "
+            "prescription text manually so it can be reviewed exactly as "
+            "written; no medication data has been extracted from the image."
+        )
 
-    logger.info("OCR Agent: processing prescription image payload (%d bytes)", len(image_base64))
-    
-    # In an environment with a local vision model (e.g., llava via ollama)
-    # or PaddleOCR/Tesseract, the image can be passed to that engine:
-    # response = await vision_client.extract_text(image_base64)
-    # return response
-    
-    # For local inference environments without heavy vision dependencies:
-    return MOCK_PRESCRIPTION_TEXT
+    raise ValueError("No image or raw text provided to OCR agent.")

@@ -92,11 +92,13 @@ async def get_adherence_score(
     """
     Get comprehensive deterministic adherence metrics, streaks, patterns, and escalation flags.
     """
-    if patient_id is not None and current_user.role in (UserRole.CLINICIAN.value, UserRole.ADMIN.value):
-        result = await db.execute(select(Patient).where(Patient.id == patient_id))
-        patient = result.scalars().first()
-        if not patient:
-            raise HTTPException(status_code=404, detail="Patient not found")
+    if patient_id is not None:
+        # Assignment-aware check for every role (patient-self, assigned
+        # clinician, or admin); previously any clinician could read any
+        # patient's adherence score by ID.
+        patient = await verify_patient_access(
+            patient_id=patient_id, current_user=current_user, db=db
+        )
     else:
         result = await db.execute(select(Patient).where(Patient.user_id == current_user.id))
         patient = result.scalars().first()

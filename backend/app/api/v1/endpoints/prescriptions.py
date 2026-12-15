@@ -17,21 +17,65 @@ from app.models.prescription import Prescription
 from app.models.prescribed_medication import PrescribedMedication
 from app.models.patient import Patient
 from app.schemas.auth import UserRole
-from app.dependencies import get_db, get_current_user, require_role
+from app.dependencies import get_db, get_current_user, require_role, verify_patient_access
 from app.models.user import User
 from app.models.types import utcnow
 from app.services import prescription_service, schedule_service
 from app.services.schedule_service import UnschedulableMedicationsError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
+import base64
+import binascii
 from app.graph.prescription_ingestion import prescription_orchestrator
+from app.core.rate_limit import rate_limit
+
+# Upload caps: prescription text is a short clinical document, and image
+# payloads are validated (type + decoded size) even though image OCR is
+# currently unavailable, so oversized/invalid payloads are rejected with
+# 422 instead of being buffered and processed.
+MAX_RAW_OCR_TEXT_CHARS = 20_000
+MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB decoded
+MAX_IMAGE_BASE64_CHARS = (MAX_IMAGE_BYTES * 4 // 3) + 1024
+_IMAGE_MAGIC = (
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"\xff\xd8\xff",        # JPEG
+    b"RIFF",               # WebP (RIFF container; checked further below)
+)
+
 
 class PrescriptionUploadRequest(BaseModel):
-    image_base64: Optional[str] = None
-    raw_ocr_text: Optional[str] = None
+    image_base64: Optional[str] = Field(default=None, max_length=MAX_IMAGE_BASE64_CHARS)
+    raw_ocr_text: Optional[str] = Field(default=None, max_length=MAX_RAW_OCR_TEXT_CHARS)
+
+    @field_validator("image_base64")
+    @classmethod
+    def validate_image_payload(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        payload = value.strip()
+        # Accept a data: URL prefix but validate the encoded body itself.
+        if payload.startswith("data:"):
+            _, _, payload = payload.partition(",")
+        try:
+            decoded = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("image_base64 is not valid base64")
+        if len(decoded) > MAX_IMAGE_BYTES:
+            raise ValueError("Prescription image exceeds the 5 MiB size limit")
+        is_webp = decoded[:4] == b"RIFF" and decoded[8:12] == b"WEBP"
+        if not (is_webp or any(decoded.startswith(m) for m in _IMAGE_MAGIC[:2])):
+            raise ValueError(
+                "Prescription image must be a PNG, JPEG or WebP image"
+            )
+        return value
 
 router = APIRouter()
 
-@router.post("/upload", response_model=PrescriptionResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/upload",
+    response_model=PrescriptionResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("prescription-upload", "RATE_LIMIT_UPLOAD_PER_MINUTE"))],
+)
 async def upload_prescription(
     upload_data: PrescriptionUploadRequest,
     current_user: User = Depends(get_current_user),
@@ -161,9 +205,17 @@ async def list_prescriptions(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ) -> Any:
-    """List patient's prescriptions (or specific patient's prescriptions for clinicians/admins)."""
-    if patient_id is not None and current_user.role in (UserRole.CLINICIAN.value, UserRole.ADMIN.value):
-        target_patient_id = patient_id
+    """List patient's prescriptions (or specific patient's prescriptions for clinicians/admins).
+
+    A caller-supplied patient_id is always checked with
+    verify_patient_access: clinicians must be assigned to the patient,
+    patients may only list their own, admins are unscoped.
+    """
+    if patient_id is not None:
+        patient = await verify_patient_access(
+            patient_id=patient_id, current_user=current_user, db=db
+        )
+        target_patient_id = patient.id
     else:
         result = await db.execute(select(Patient).filter(Patient.user_id == current_user.id))
         patient = result.scalars().first()
@@ -189,13 +241,13 @@ async def get_prescription(
     if not prescription:
         raise HTTPException(status_code=404, detail="Prescription not found")
     
-    # Simple auth check
-    if current_user.role == "PATIENT":
-        result = await db.execute(select(Patient).filter(Patient.user_id == current_user.id))
-        patient = result.scalars().first()
-        if not patient or prescription.patient_id != patient.id:
-            raise HTTPException(status_code=403, detail="Not authorized")
-            
+    # Assignment-aware authorization for every role: patient-self,
+    # assigned clinician, or admin. An unassigned clinician must not be
+    # able to read another clinician's patient's prescription by ID.
+    await verify_patient_access(
+        patient_id=prescription.patient_id, current_user=current_user, db=db
+    )
+
     return prescription
 
 @router.put("/{id}/verify", response_model=PrescriptionVerifyResponse)
@@ -232,6 +284,12 @@ async def verify_prescription(
     prescription = result.scalars().first()
     if not prescription:
         raise HTTPException(status_code=404, detail="Prescription not found")
+
+    # Only the assigned clinician (or an admin) may verify/correct this
+    # patient's prescription.
+    await verify_patient_access(
+        patient_id=prescription.patient_id, current_user=current_user, db=db
+    )
 
     prescription.verification_status = "VERIFIED" if verify_data.verified else "REJECTED"
     # Audit trail: record which clinician signed off, and when

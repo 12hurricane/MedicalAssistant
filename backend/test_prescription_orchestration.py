@@ -5,7 +5,7 @@ from httpx import AsyncClient
 from datetime import date
 from sqlalchemy import select
 
-from app.agents.ocr_agent import extract_prescription_text, MOCK_PRESCRIPTION_TEXT
+from app.agents.ocr_agent import OCRUnavailable, extract_prescription_text
 from app.agents.parsing_agent import parse_prescription_text, _heuristic_parse_prescription
 from app.agents.safety_agent import verify_prescription_safety
 from app.graph.prescription_ingestion import prescription_orchestrator
@@ -25,12 +25,11 @@ async def test_ocr_agent_returns_provided_raw_text():
 
 
 @pytest.mark.asyncio
-async def test_ocr_agent_extracts_from_image_base64():
-    """OCR agent returns realistic simulated text when an image payload is provided."""
+async def test_ocr_agent_rejects_image_instead_of_fabricating():
+    """Image OCR is unavailable: it must fail explicitly, never invent data."""
     fake_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-    extracted = await extract_prescription_text(image_base64=fake_b64)
-    assert "Metformin" in extracted
-    assert "Lisinopril" in extracted
+    with pytest.raises(OCRUnavailable, match="OCR is not available"):
+        await extract_prescription_text(image_base64=fake_b64)
 
 
 @pytest.mark.asyncio
@@ -145,9 +144,13 @@ def test_safety_agent_detects_polypharmacy():
 @pytest.mark.asyncio
 async def test_langgraph_orchestration_end_to_end():
     """Test full LangGraph StateGraph pipeline execution."""
-    fake_b64 = "fake-image-bytes-base64"
     state = await prescription_orchestrator.ainvoke({
-        "image_base64": fake_b64,
+        "raw_ocr_text": (
+            "Dr. Alice Example\n"
+            "City Clinic\n"
+            "Date: 2026-11-01\n"
+            "1. Amoxicillin 500mg - 1 capsule three times daily for 10 days"
+        ),
         "patient_allergies": [],
         "patient_conditions": [],
         "existing_medications": [],
@@ -179,7 +182,14 @@ async def test_upload_prescription_api_success(client: AsyncClient, session):
     token = create_access_token(data={"sub": str(user.id)}, token_version=user.token_version)
 
     headers = {"Authorization": f"Bearer {token}"}
-    payload = {"image_base64": "dummy-base64-prescription-image"}
+    payload = {
+        "raw_ocr_text": (
+            "Dr. Alice Example\n"
+            "City Clinic\n"
+            "Date: 2026-11-01\n"
+            "1. Amoxicillin 500mg - 1 capsule three times daily for 10 days"
+        )
+    }
 
     response = await client.post("/api/v1/prescriptions/upload", json=payload, headers=headers)
     assert response.status_code == 201

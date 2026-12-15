@@ -1,5 +1,5 @@
 from typing import Any, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -14,8 +14,8 @@ router = APIRouter()
 
 @router.get("", response_model=List[PatientResponse])
 async def list_patients(
-    skip: int = 0,
-    limit: int = 50,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
     search: Optional[str] = None,
     current_user: User = Depends(
         require_role(UserRole.CLINICIAN.value, UserRole.ADMIN.value)

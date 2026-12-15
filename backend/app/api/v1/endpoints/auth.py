@@ -6,15 +6,16 @@ from app.schemas.auth import UserRegister, TokenResponse, TokenRefresh, UserResp
 from app.services.auth_service import auth_service
 from app.dependencies import get_db, get_current_user
 from app.core.security import create_access_token, create_refresh_token, decode_token, TOKEN_TYPE_REFRESH
+from app.core.rate_limit import rate_limit
 
 router = APIRouter()
 
-@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(rate_limit("auth", "RATE_LIMIT_AUTH_PER_MINUTE"))])
 async def register(user_data: UserRegister, db: AsyncSession = Depends(get_db)) -> Any:
     """Register a new user."""
     return await auth_service.register_user(db, user_data)
 
-@router.post("/login", response_model=TokenResponse)
+@router.post("/login", response_model=TokenResponse, dependencies=[Depends(rate_limit("auth", "RATE_LIMIT_AUTH_PER_MINUTE"))])
 async def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
@@ -25,7 +26,7 @@ async def login(
     refresh_token = create_refresh_token(data={"sub": str(user.id)}, token_version=user.token_version)
     return TokenResponse(access_token=access_token, refresh_token=refresh_token)
 
-@router.post("/refresh", response_model=TokenResponse)
+@router.post("/refresh", response_model=TokenResponse, dependencies=[Depends(rate_limit("auth", "RATE_LIMIT_AUTH_PER_MINUTE"))])
 async def refresh(token_data: TokenRefresh, db: AsyncSession = Depends(get_db)) -> Any:
     """Refresh access token. Only accepts a refresh token, not an access token."""
     token_payload = decode_token(token_data.refresh_token, expected_type=TOKEN_TYPE_REFRESH)
